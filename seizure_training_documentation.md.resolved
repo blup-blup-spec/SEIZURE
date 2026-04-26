@@ -1,0 +1,385 @@
+# 🧠 Epileptic Seizure Prediction — Training Documentation
+
+> **Project:** IoT-based Seizure Prediction System  
+> **File:** [seizure_prediction_colab.ipynb](file:///c:/IOT%20PROJECTS/SEIZURE/seizure_prediction_colab.ipynb)  
+> **Date:** 29 March 2026  
+> **Target Hardware:** Raspberry Pi (ARM CPU)
+
+---
+
+## 1. Project Overview
+
+This notebook trains a **deep learning model** to predict epileptic seizures **before they happen** using scalp EEG signals. The trained model is converted to **TensorFlow Lite (float16)** for real-time inference on a Raspberry Pi.
+
+### Problem Statement
+
+| Aspect | Detail |
+|---|---|
+| **Input** | Multi-channel scalp EEG signal (18 channels, 256 Hz) |
+| **Output** | Binary classification — `0` (Normal) or `1` (Seizure coming in ≤30 min) |
+| **Challenge** | Extreme class imbalance — seizures are rare (~2% of total recording time) |
+| **Constraint** | Model must run on Raspberry Pi CPU in real-time |
+
+### End-to-End Pipeline
+
+```mermaid
+graph LR
+    A[CHB-MIT EEG Data] --> B[MNE Library]
+    B --> C[5-sec Windowing]
+    C --> D[Label: Normal vs Pre-ictal]
+    D --> E[1D-MobileNetV2 Training]
+    E --> F[TFLite Conversion]
+    F --> G[Raspberry Pi Deployment]
+```
+
+---
+
+## 2. Dataset — CHB-MIT Scalp EEG
+
+### Source
+
+| Field | Value |
+|---|---|
+| **Name** | CHB-MIT Scalp EEG Database |
+| **Source** | [PhysioNet](https://physionet.org/content/chbmit/1.0.0/) |
+| **Format** | European Data Format (`.edf`) |
+| **Patient Used** | `chb01` (pediatric female) |
+| **Sampling Rate** | 256 Hz |
+| **Channels** | 23 total, **18 selected** (standard 10-20 montage) |
+
+### Files Downloaded
+
+| File | Type | Seizure Info |
+|---|---|---|
+| `chb01-summary.txt` | Annotation file | Seizure onset/offset times for all recordings |
+| `chb01_01.edf` | EEG recording (~1 hr) | ❌ No seizure (inter-ictal) |
+| `chb01_02.edf` | EEG recording (~1 hr) | ❌ No seizure (inter-ictal) |
+| `chb01_03.edf` | EEG recording (~1 hr) | ✅ Seizure at **2996–3036 s** |
+| `chb01_04.edf` | EEG recording (~1 hr) | ✅ Seizure at **1467–1494 s** |
+| `chb01_15.edf` | EEG recording (~1 hr) | ✅ Seizure at **1732–1772 s** |
+| `chb01_16.edf` | EEG recording (~1 hr) | ✅ Seizure at **1015–1066 s** |
+
+> [!NOTE]
+> Total download ≈ **250 MB**. Files are cached — re-running skips already downloaded files.
+
+### 18 EEG Channels Used (Standard 10-20 Bipolar Montage)
+
+```
+FP1-F7, F7-T7, T7-P7, P7-O1, FP1-F3, F3-C3, C3-P3, P3-O1,
+FP2-F4, F4-C4, C4-P4, P4-O2, FP2-F8, F8-T8, T8-P8, P8-O2,
+FZ-CZ, CZ-PZ
+```
+
+---
+
+## 3. Data Preprocessing
+
+### 3.1 Reading EEG Files
+
+- Library: **MNE-Python** (`mne.io.read_raw_edf`)
+- Each `.edf` file is loaded fully into memory (`preload=True`)
+- Files with fewer than 18 channels are skipped automatically
+
+### 3.2 Bandpass Filtering
+
+```
+Filter: 0.5 Hz – 45.0 Hz (Butterworth bandpass)
+```
+
+| Reason | Detail |
+|---|---|
+| **High-pass 0.5 Hz** | Removes DC drift and movement artifacts |
+| **Low-pass 45 Hz** | Removes powerline noise (50/60 Hz) and high-freq muscle artifacts |
+| **Preserved bands** | Delta (0.5–4), Theta (4–8), Alpha (8–13), Beta (13–30), Low Gamma (30–45) |
+
+### 3.3 Windowing
+
+| Parameter | Value |
+|---|---|
+| **Window duration** | 5 seconds |
+| **Window samples** | 1280 (= 256 Hz × 5 s) |
+| **Window shape** | `(1280, 18)` — 1280 timesteps × 18 channels |
+| **Overlap** | None (non-overlapping contiguous windows) |
+
+### 3.4 Labeling Strategy
+
+```mermaid
+graph LR
+    subgraph Timeline
+        A["Inter-ictal<br/>Label = 0"] --> B["Pre-ictal<br/>(30 min before)<br/>Label = 1"]
+        B --> C["Ictal<br/>(seizure)<br/>SKIPPED"]
+        C --> D["Post-ictal<br/>Label = 0"]
+    end
+```
+
+| Label | Definition | Meaning |
+|---|---|---|
+| `0` — Inter-ictal | EEG segments **far from any seizure** | Normal brain activity |
+| `1` — Pre-ictal | EEG segments in the **30-minute window before seizure onset** | Brain transitioning toward seizure |
+| *(skipped)* — Ictal | Segments **during the seizure** itself | Excluded from training |
+
+> [!IMPORTANT]
+> The 30-minute pre-ictal window is a clinically motivated choice — research shows detectable EEG changes begin 15–45 minutes before seizure onset.
+
+### 3.5 Normalization
+
+- **Method:** Per-channel Z-score normalization
+- **Formula:** `X = (X - μ) / (σ + 1e-8)`
+- Computed globally across the entire dataset (all windows, all timesteps)
+
+### 3.6 Expected Dataset Statistics
+
+| Metric | Approximate Value |
+|---|---|
+| Total windows | ~4,300 |
+| Class 0 (inter-ictal) | ~3,100 (72%) |
+| Class 1 (pre-ictal) | ~1,200 (28%) |
+| Each window shape | `(1280, 18)` |
+
+---
+
+## 4. Train / Validation Split
+
+| Set | Proportion | Stratified |
+|---|---|---|
+| Training | 80% | ✅ Yes (preserves class ratio) |
+| Validation | 20% | ✅ Yes |
+
+- **Random seed:** 42 (reproducible)
+- **Stratification** ensures both sets have the same inter-ictal / pre-ictal ratio
+
+---
+
+## 5. Model Architecture — 1D-MobileNetV2
+
+### 5.1 Why MobileNetV2?
+
+| Reason | Detail |
+|---|---|
+| **Lightweight** | Designed for mobile/edge devices — perfect for RPi |
+| **Efficient** | Depthwise separable convolutions reduce parameters 8–9× vs standard conv |
+| **Proven** | State-of-the-art on ImageNet; adapted here to 1D temporal signals |
+| **TFLite-friendly** | Converts cleanly to TFLite with full quantization support |
+
+### 5.2 Architecture Diagram
+
+```mermaid
+graph TD
+    A["Input (1280, 18)"] --> B["Stem: Conv1D(32, k=3, s=2)<br/>+ BN + ReLU6"]
+    B --> C["IRB: t=1, c=16, s=1, n=1"]
+    C --> D["IRB: t=6, c=24, s=2, n=2"]
+    D --> E["IRB: t=6, c=32, s=2, n=3"]
+    E --> F["IRB: t=6, c=64, s=2, n=2"]
+    F --> G["IRB: t=6, c=96, s=1, n=2"]
+    G --> H["Conv1D(128, k=1) + BN + ReLU6"]
+    H --> I["GlobalAveragePooling1D"]
+    I --> J["Dropout(0.3)"]
+    J --> K["Dense(1, sigmoid)"]
+    K --> L["Output: P(pre-ictal)"]
+```
+
+> **IRB** = Inverted Residual Block | **t** = expansion factor | **c** = output channels | **s** = stride | **n** = repeats
+
+### 5.3 Inverted Residual Block (Core Building Block)
+
+Each block follows the **expand → depthwise → project** pattern:
+
+```
+┌─────────────────────────────────────────────┐
+│ Input (N, T, C_in)                          │
+│                                             │
+│ 1. EXPAND:   Conv1D(C_in × t, k=1) → BN → ReLU6    │
+│ 2. DEPTHWISE: Conv1D(groups=C, k=5, s) → BN → ReLU6 │
+│ 3. PROJECT:  Conv1D(C_out, k=1) → BN (linear)       │
+│                                             │
+│ + Residual skip connection (if s=1 & C_in==C_out)    │
+└─────────────────────────────────────────────┘
+```
+
+| Component | Purpose |
+|---|---|
+| **Expand (1×1 conv)** | Increases channel dimensionality by factor `t` |
+| **Depthwise (grouped conv)** | Spatial filtering — each channel filtered independently (`groups=C`) |
+| **Project (1×1 conv, linear)** | Compresses back to output channels, **no activation** (preserves information) |
+| **Residual connection** | Gradient highway — prevents vanishing gradients in deep networks |
+| **ReLU6** | `min(max(0, x), 6)` — bounded activation, better for quantized models |
+
+### 5.4 Block Configuration Table
+
+| Block | Expansion (t) | Output Channels | Stride | Repeats | Output Shape |
+|---|---|---|---|---|---|
+| Stem | — | 32 | 2 | 1 | `(640, 32)` |
+| IRB-1 | 1 | 16 | 1 | 1 | `(640, 16)` |
+| IRB-2 | 6 | 24 | 2 | 2 | `(320, 24)` |
+| IRB-3 | 6 | 32 | 2 | 3 | `(160, 32)` |
+| IRB-4 | 6 | 64 | 2 | 2 | `(80, 64)` |
+| IRB-5 | 6 | 96 | 1 | 2 | `(80, 96)` |
+| Head Conv | — | 128 | 1 | 1 | `(80, 128)` |
+| GAP | — | 128 | — | — | `(128,)` |
+| Dense | — | 1 | — | — | `(1,)` |
+
+### 5.5 Key Design Choices
+
+| Choice | Value | Why |
+|---|---|---|
+| **Kernel size** | 5 (depthwise blocks) | Captures ~20 ms of EEG context per layer — matches EEG event durations |
+| **Depthwise via groups** | `Conv1D(groups=C)` | True depthwise separable conv; TFLite-compatible |
+| **Dropout** | 0.3 before final dense | Prevents overfitting on small dataset |
+| **Sigmoid output** | 1 neuron | Binary classification (pre-ictal probability) |
+
+---
+
+## 6. Training Configuration
+
+### 6.1 Class Imbalance Handling
+
+```python
+class_weight = compute_class_weight('balanced', classes=[0, 1], y=y_train)
+# Example output: {0: 0.69, 1: 1.79}
+```
+
+- **Balanced class weights** inversely proportional to class frequency
+- Penalizes misclassifying the rare pre-ictal class **more heavily**
+- Prevents the model from learning the trivial "always predict 0" strategy
+
+### 6.2 Optimizer & Loss
+
+| Parameter | Value | Reason |
+|---|---|---|
+| **Optimizer** | Adam | Adaptive learning rate, fast convergence |
+| **Learning rate** | 1e-3 (0.001) | Standard starting point for Adam |
+| **Loss** | Binary Cross-Entropy | Standard for binary classification |
+| **Metrics** | Accuracy + **AUC** | AUC is the primary metric (robust to imbalance) |
+
+### 6.3 Callbacks
+
+| Callback | Configuration | Purpose |
+|---|---|---|
+| **EarlyStopping** | `patience=5`, `monitor=val_auc`, `mode=max`, `restore_best_weights=True` | Stops training when validation AUC stops improving; restores the best model |
+| **ReduceLROnPlateau** | `factor=0.5`, `patience=3` | Halves learning rate when validation loss plateaus |
+
+### 6.4 Training Hyperparameters
+
+| Parameter | Value |
+|---|---|
+| **Epochs** | 30 (max, early stopping likely triggers earlier) |
+| **Batch size** | 32 |
+| **Validation split** | 20% (stratified) |
+
+---
+
+## 7. Model Export — TensorFlow Lite
+
+### 7.1 Conversion Process
+
+```python
+converter = tf.lite.TFLiteConverter.from_keras_model(model)
+converter.optimizations = [tf.lite.Optimize.DEFAULT]
+converter.target_spec.supported_types = [tf.float16]
+tflite_model = converter.convert()
+```
+
+### 7.2 Quantization Details
+
+| Aspect | Detail |
+|---|---|
+| **Type** | Post-training float16 quantization |
+| **Precision** | Weights stored as float16 (half-precision) |
+| **Inference** | Weights upcast to float32 at runtime — **no accuracy loss** |
+| **Size reduction** | ~50% smaller than float32 model |
+| **Output file** | `seizure_mobilenetv2.tflite` |
+| **Expected size** | ~100–200 KB |
+
+> [!TIP]
+> Float16 quantization is the safest quantization method — it provides size reduction with **zero accuracy degradation**, unlike int8 which can lose precision.
+
+### 7.3 TFLite Verification
+
+The notebook runs a sanity check after conversion:
+
+```python
+interpreter = tf.lite.Interpreter(model_path="seizure_mobilenetv2.tflite")
+# Feed one validation sample → verify output is a valid probability [0, 1]
+```
+
+---
+
+## 8. Deployment on Raspberry Pi
+
+### 8.1 What You Need on the Pi
+
+```bash
+pip install tflite-runtime numpy mne
+```
+
+> [!IMPORTANT]
+> You do **NOT** need full TensorFlow on the Pi. The `tflite-runtime` package is only ~30 MB vs ~500+ MB for full TF.
+
+### 8.2 Inference Code for Pi
+
+```python
+import numpy as np
+from tflite_runtime.interpreter import Interpreter
+
+# Load model
+interp = Interpreter(model_path="seizure_mobilenetv2.tflite")
+interp.allocate_tensors()
+inp_d = interp.get_input_details()
+out_d = interp.get_output_details()
+
+# Feed a 5-second EEG window (1280 samples × 18 channels)
+eeg_window = np.random.randn(1, 1280, 18).astype(np.float32)  # replace with real EEG
+interp.set_tensor(inp_d[0]['index'], eeg_window)
+interp.invoke()
+prob = interp.get_tensor(out_d[0]['index'])[0][0]
+
+if prob > 0.5:
+    print(f"⚠️ ALERT: Pre-ictal state detected (P={prob:.2f})")
+else:
+    print(f"✓ Normal (P={prob:.2f})")
+```
+
+### 8.3 Real-Time Pipeline on Pi
+
+```mermaid
+graph LR
+    A["EEG Sensor<br/>(e.g., OpenBCI)"] -->|"256 Hz × 18 ch"| B["Raspberry Pi"]
+    B --> C["Buffer 5-sec window"]
+    C --> D["Normalize (Z-score)"]
+    D --> E["TFLite Inference<br/>(~10 ms)"]
+    E -->|"P > 0.5"| F["🚨 Alert / Buzzer"]
+    E -->|"P ≤ 0.5"| G["✓ Continue monitoring"]
+```
+
+---
+
+## 9. Libraries & Dependencies
+
+| Library | Version | Purpose |
+|---|---|---|
+| `tensorflow` | 2.x | Model building, training, TFLite conversion |
+| `mne` | latest | Reading `.edf` EEG files, signal filtering |
+| `scikit-learn` | (bundled) | Train/test split, class weight computation |
+| `numpy` | (bundled) | Array operations |
+
+---
+
+## 10. File Summary
+
+| File | Location | Purpose |
+|---|---|---|
+| `seizure_prediction_colab.ipynb` | `c:\IOT PROJECTS\SEIZURE\` | Main training notebook (run in Google Colab) |
+| `seizure_colab_script.py` | `c:\IOT PROJECTS\SEIZURE\` | Same code as `.py` (reference copy) |
+| `seizure_mobilenetv2.tflite` | Generated after training | Quantized model for Raspberry Pi |
+| `chb01/` | Generated in Colab runtime | Downloaded EEG data (not committed) |
+
+---
+
+## 11. Key Takeaways
+
+1. **Train on Colab/Laptop** → full TensorFlow + GPU acceleration
+2. **Deploy on Pi** → lightweight TFLite runtime only
+3. **Class weights** handle the seizure rarity problem
+4. **EarlyStopping on AUC** ensures the model generalizes (not just memorizes)
+5. **Float16 quantization** halves model size with zero accuracy loss
+6. **5-second windows** provide a clinically meaningful prediction granularity
